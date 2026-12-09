@@ -2,10 +2,12 @@
 //! the report part found by content type and file name, unpacked and parsed
 //! inside the caps.
 //!
-//! A message with too many boundary-looking lines is refused before it's
-//! parsed. mail-parser is told to stop one part past the part cap, so a
-//! message over it is refused rather than half read, and parts deeper than
-//! the depth cap are never looked at.
+//! A message with too many boundary-looking lines is refused. mail-parser is
+//! told to stop one part past the part cap, so a message over it is refused
+//! rather than half read, and parts deeper than the depth cap are never
+//! looked at. Both caps are about the report's own structure: the message a
+//! failure report carries is somebody's ordinary mail, with as many parts
+//! and `--` lines as it happens to have, and is left out of both counts.
 
 use std::time::Instant;
 
@@ -35,22 +37,31 @@ fn is_feedback_report(part: MessagePart<'_>) -> bool {
             .is_some_and(|t| t.eq_ignore_ascii_case("feedback-report"))
 }
 
-/// What a non-multipart part holds, judged by its content type and then by
-/// its file name. Never [`Kind::Ruf`]: a failure report is a whole message,
-/// not an attachment.
+/// The archive types that say how a report is packed but not which report
+/// it is. Aggregate reports normally arrive under one of these, and so does
+/// a TLS report from a sender whose MIME library doesn't know
+/// `application/tlsrpt+gzip`.
+fn is_generic_archive(ctype: &str) -> bool {
+    matches!(ctype, "application/zip" | "application/x-zip-compressed" | "application/gzip" | "application/x-gzip")
+}
+
+/// What a non-multipart part holds, judged by its content type and its file
+/// name. A content type that names the report decides alone. A generic
+/// archive type lets a `.json` or `.json.gz` name make it a TLS report, and
+/// is an aggregate report otherwise. Never [`Kind::Ruf`]: a failure report
+/// is a whole message, not an attachment.
 pub fn classify_part(ctype: &str, filename: &str) -> Option<Kind> {
     let filename = filename.to_ascii_lowercase();
+    let json_name = filename.ends_with(".json") || filename.ends_with(".json.gz");
     match ctype.to_ascii_lowercase().as_str() {
         "application/tlsrpt+gzip" | "application/tlsrpt+json" => return Some(Kind::Tlsrpt),
-        "application/zip"
-        | "application/x-zip-compressed"
-        | "application/gzip"
-        | "application/x-gzip"
-        | "text/xml"
-        | "application/xml" => return Some(Kind::Dmarc),
+        "text/xml" | "application/xml" => return Some(Kind::Dmarc),
+        archive if is_generic_archive(archive) => {
+            return Some(if json_name { Kind::Tlsrpt } else { Kind::Dmarc });
+        }
         _ => {}
     }
-    if filename.ends_with(".json") || filename.ends_with(".json.gz") {
+    if json_name {
         return Some(Kind::Tlsrpt);
     }
     if filename.ends_with(".xml") || filename.ends_with(".xml.gz") || filename.ends_with(".zip") {
@@ -77,15 +88,47 @@ fn leaves<'m>(message: &'m Message<'_>, max_depth: usize) -> Vec<MessagePart<'m>
     out
 }
 
+/// Lines that start with `--`, which is what a multipart delimiter looks like.
+fn boundary_lines(raw: &[u8]) -> usize {
+    raw.split(|b| *b == b'\n').filter(|line| line.starts_with(b"--")).count()
+}
+
+/// The byte range of the reported message inside a failure report: the body
+/// of the first `message/rfc822` part directly under the root.
+fn reported_message_span(message: &Message<'_>, raw_len: usize) -> Option<std::ops::Range<usize>> {
+    let part = message
+        .root_part()
+        .children()
+        .find(|part| matches!(content_type(*part).as_str(), "message/rfc822" | "message/global"))?;
+    let (start, end) = (part.offset_body() as usize, part.offset_end() as usize);
+    (start <= end && end <= raw_len).then_some(start..end)
+}
+
 pub(crate) fn parse_message(raw: &[u8], limits: &Limits, deadline: Instant) -> Result<Report, Error> {
-    let boundary_lines = raw.split(|b| *b == b'\n').filter(|line| line.starts_with(b"--")).count();
-    if boundary_lines > limits.max_boundary_lines {
-        return Err(Error::Malformed("too many MIME parts".into()));
-    }
+    let too_many = || Error::Malformed("too many MIME parts".into());
+    // Counted before anything is parsed. A message over the cap is still
+    // handed to mail-parser, which stops at the part cap whatever the line
+    // count, because only the parsed structure can say whether the lines
+    // belong to the report or to the message a failure report carries.
+    let over_boundary_cap = boundary_lines(raw) > limits.max_boundary_lines;
     let message =
         MessageParser::new().max_parts(limits.max_mime_parts.saturating_add(1)).parse(raw).ok_or(Error::NoReport)?;
-    if message.parts().len() > limits.max_mime_parts {
-        return Err(Error::Malformed("too many MIME parts".into()));
+    let failure_report = is_feedback_report(message.root_part());
+    if failure_report {
+        // The reported message is kept as a header block and nothing else,
+        // so its own parts and its body's `--` lines (a patch, a signature
+        // separator, a dashed rule) are not the report's structure.
+        if over_boundary_cap {
+            let span = reported_message_span(&message, raw.len()).ok_or_else(too_many)?;
+            if boundary_lines(&raw[..span.start]) + boundary_lines(&raw[span.end..]) > limits.max_boundary_lines {
+                return Err(too_many());
+            }
+        }
+        if message.root().parts().count() > limits.max_mime_parts {
+            return Err(too_many());
+        }
+    } else if over_boundary_cap || message.parts().len() > limits.max_mime_parts {
+        return Err(too_many());
     }
     let header_from = message
         .from()
@@ -95,7 +138,7 @@ pub(crate) fn parse_message(raw: &[u8], limits: &Limits, deadline: Instant) -> R
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    if is_feedback_report(message.root_part()) {
+    if failure_report {
         let invalid = |e| Error::Invalid(Kind::Ruf, e);
         let (report, original) = ruf::parse(&message, limits).map_err(invalid)?;
         check_fields(&report, limits).map_err(invalid)?;
@@ -106,12 +149,22 @@ pub(crate) fn parse_message(raw: &[u8], limits: &Limits, deadline: Instant) -> R
         if part.is_message() {
             continue;
         }
-        let Some(kind) = classify_part(&content_type(part), part.attachment_name().unwrap_or("")) else {
+        let ctype = content_type(part);
+        let Some(mut kind) = classify_part(&ctype, part.attachment_name().unwrap_or("")) else {
             continue;
         };
-        let invalid = |e| Error::Invalid(kind, e);
         let original = unpack::unpack(&part.decoded(), limits.max_unpacked_bytes)
-            .map_err(|e| invalid(InvalidReport::new(e.to_string())))?;
+            .map_err(|e| Error::Invalid(kind, InvalidReport::new(e.to_string())))?;
+        // A generic archive whose name said nothing was taken for an
+        // aggregate report. XML can't open with a brace and a TLS report
+        // has to, so the unpacked bytes settle it.
+        if kind == Kind::Dmarc
+            && is_generic_archive(&ctype)
+            && original.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+        {
+            kind = Kind::Tlsrpt;
+        }
+        let invalid = |e| Error::Invalid(kind, e);
         if Instant::now() > deadline {
             return Err(invalid("report took too long to parse".into()));
         }
@@ -160,12 +213,19 @@ mod tests {
         assert_eq!(classify_part("application/octet-stream", "report.ZIP"), Some(Kind::Dmarc));
         assert_eq!(classify_part("application/tlsrpt+gzip", "x.json.gz"), Some(Kind::Tlsrpt));
         assert_eq!(classify_part("application/octet-stream", "x.json"), Some(Kind::Tlsrpt));
+        // A generic archive type leaves the choice to the file name.
+        assert_eq!(classify_part("application/gzip", "reporter!example.com!1!2.json.gz"), Some(Kind::Tlsrpt));
+        assert_eq!(classify_part("application/x-gzip", "R.JSON.GZ"), Some(Kind::Tlsrpt));
+        assert_eq!(classify_part("application/zip", "report.json"), Some(Kind::Tlsrpt));
+        assert_eq!(classify_part("application/gzip", "google.com!example.com!1!2.xml.gz"), Some(Kind::Dmarc));
+        // A type that names the report is not overruled by the name.
+        assert_eq!(classify_part("text/xml", "x.json"), Some(Kind::Dmarc));
         assert_eq!(classify_part("text/plain", ""), None);
         assert_eq!(classify_part("text/html", "index.html"), None);
     }
 
     #[test]
-    fn many_boundaries_are_refused_before_parsing() {
+    fn many_boundaries_are_refused() {
         let raw = format!("From: a@example.com\r\n\r\n{}", "--x\r\n".repeat(300));
         let got = parse_message(raw.as_bytes(), &Limits::DEFAULT, soon());
         assert!(matches!(got, Err(Error::Malformed(_))));

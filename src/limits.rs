@@ -15,11 +15,13 @@ pub struct Limits {
     /// MIME nesting, the root message included. Parts deeper than this are
     /// never looked at.
     pub max_mime_depth: usize,
-    /// MIME parts in one message. A report message has two or three.
+    /// MIME parts in one message. A report message has two or three. The
+    /// parts of the message a failure report carries are not counted.
     pub max_mime_parts: usize,
-    /// Lines starting with `--` allowed before the message is parsed at all.
-    /// Each multipart delimiter is one; a real report has three or four, and
-    /// base64 never starts a line with `-`.
+    /// Lines starting with `--` allowed in one message. Each multipart
+    /// delimiter is one; a real report has three or four, and base64 never
+    /// starts a line with `-`. The body of the message a failure report
+    /// carries is not counted.
     pub max_boundary_lines: usize,
     /// Records in one report: aggregate `<record>`s, or TLS report policies
     /// plus their failure details plus their `mx-host` names. The TLS count

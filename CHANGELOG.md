@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- A TLS report attached under a generic archive type (`application/gzip`,
+  `application/x-gzip`, `application/zip`, `application/x-zip-compressed`)
+  is read as a TLS report. `classify_part` lets a `.json` or `.json.gz` name
+  decide for those types, and `parse_message` looks at the first unpacked
+  byte when the name says nothing. These parts were parsed as aggregate
+  reports and refused as `Invalid(Kind::Dmarc, ..)`.
+- `max_mime_parts` and `max_boundary_lines` leave out the message a failure
+  report carries. A report whose reported message had more than 256 lines
+  starting with `--`, or about 62 parts, was refused as malformed.
+
 ## 0.2.0 (2026-11-21)
 
 Hardening against reports built to cost far more memory than their size. A

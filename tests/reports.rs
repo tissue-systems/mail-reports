@@ -93,6 +93,125 @@ fn gzipped_tlsrpt_attachment_is_found() {
     assert_eq!(report.original, json);
 }
 
+fn gzipped_tlsrpt_message(part_headers: &str) -> (String, &'static [u8]) {
+    use std::io::Write;
+    let json: &[u8] = include_bytes!("fixtures/microsoft-tlsrpt.json");
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(json).unwrap();
+    let b64 = base64_lines(&enc.finish().unwrap());
+    let raw = format!(
+        "From: TLSRPT <tlsrpt-noreply@microsoft.com>\r\n\
+         Content-Type: multipart/mixed; boundary=\"b\"\r\n\
+         \r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nThis is a TLS report.\r\n\
+         --b\r\n{part_headers}\
+         Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--b--\r\n"
+    );
+    (raw, json)
+}
+
+#[test]
+fn tlsrpt_under_a_generic_gzip_type_is_found_by_its_name() {
+    // RFC 8460 asks for application/tlsrpt+gzip; a generic MIME library
+    // writes application/gzip and leaves the name to say what it is.
+    for ctype in ["application/gzip", "application/x-gzip"] {
+        let (raw, json) = gzipped_tlsrpt_message(&format!(
+            "Content-Type: {ctype}; name=\"microsoft.com!example.com!1!2.json.gz\"\r\n\
+             Content-Disposition: attachment; filename=\"microsoft.com!example.com!1!2.json.gz\"\r\n"
+        ));
+        let report = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline()).unwrap();
+        assert_eq!(report.kind(), Kind::Tlsrpt, "{ctype}");
+        assert_eq!(report.body.domain(), "example.com");
+        assert_eq!(report.original, json);
+    }
+}
+
+#[test]
+fn tlsrpt_under_a_generic_gzip_type_with_no_name_is_found_by_its_content() {
+    let (raw, json) = gzipped_tlsrpt_message("Content-Type: application/gzip\r\n");
+    let report = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline()).unwrap();
+    assert_eq!(report.kind(), Kind::Tlsrpt);
+    assert_eq!(report.original, json);
+}
+
+#[test]
+fn a_bad_tlsrpt_under_a_generic_gzip_type_is_counted_as_tlsrpt() {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"{\"not\": \"a report\"}").unwrap();
+    let b64 = base64_lines(&enc.finish().unwrap());
+    let raw = format!(
+        "From: a@example.com\r\nContent-Type: application/gzip; name=\"r.json.gz\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
+    );
+    let got = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline());
+    assert!(matches!(got, Err(Error::Invalid(Kind::Tlsrpt, _))), "{got:?}");
+}
+
+fn failure_report_carrying(reported: &str) -> String {
+    format!(
+        "From: dmarc@reporter.example\r\n\
+         Content-Type: multipart/report; report-type=feedback-report; boundary=\"r\"\r\n\
+         \r\n\
+         --r\r\nContent-Type: text/plain\r\n\r\nA message failed DMARC.\r\n\
+         --r\r\nContent-Type: message/feedback-report\r\n\r\n\
+         Feedback-Type: auth-failure\r\nAuth-Failure: dmarc\r\n\
+         Source-IP: 192.0.2.7\r\nReported-Domain: example.com\r\n\
+         --r\r\nContent-Type: message/rfc822\r\n\r\n\
+         {reported}\
+         --r--\r\n"
+    )
+}
+
+#[test]
+fn failure_report_survives_a_reported_message_full_of_dash_lines() {
+    // A patch that removes lines starting with `-`, or a long thread of
+    // `-- ` signatures: every one of these lines starts with `--`.
+    let reported =
+        format!("From: someone@example.com\r\nSubject: [PATCH] tidy\r\n\r\n{}", "--- a/old line\r\n".repeat(400));
+    let raw = failure_report_carrying(&reported);
+    let report = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline()).unwrap();
+    let Body::Ruf(ruf) = &report.body else { panic!("expected a failure report") };
+    assert_eq!(ruf.source_ip, "192.0.2.7");
+    assert!(ruf.headers.contains("Subject: [PATCH] tidy"));
+    assert!(!String::from_utf8_lossy(&report.original).contains("old line"));
+}
+
+#[test]
+fn failure_report_survives_a_reported_message_with_many_parts() {
+    let parts = "--m\r\nContent-Type: text/plain\r\n\r\nx\r\n".repeat(100);
+    let reported = format!(
+        "From: someone@example.com\r\nSubject: newsletter\r\n\
+         Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n{parts}--m--\r\n"
+    );
+    let raw = failure_report_carrying(&reported);
+    let report = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline()).unwrap();
+    let Body::Ruf(ruf) = &report.body else { panic!("expected a failure report") };
+    assert!(ruf.headers.contains("Subject: newsletter"));
+}
+
+#[test]
+fn failure_report_caps_still_hold_outside_the_reported_message() {
+    // 70 parts of the report itself, with no reported message at all.
+    let parts = "--r\r\nContent-Type: text/plain\r\n\r\nx\r\n".repeat(70);
+    let head = "From: dmarc@reporter.example\r\n\
+        Content-Type: multipart/report; report-type=feedback-report; boundary=\"r\"\r\n\r\n";
+    let got = parse_message(format!("{head}{parts}--r--\r\n").as_bytes(), &Limits::DEFAULT, deadline());
+    assert!(matches!(got, Err(Error::Malformed(_))), "{got:?}");
+
+    // 300 dash lines in the report's own text part, before the reported message.
+    let raw = failure_report_carrying("From: someone@example.com\r\n\r\nbody\r\n")
+        .replace("A message failed DMARC.\r\n", &"--x\r\n".repeat(300));
+    let got = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline());
+    assert!(matches!(got, Err(Error::Malformed(_))), "{got:?}");
+
+    // And after it.
+    let raw = failure_report_carrying("From: someone@example.com\r\n\r\nbody\r\n")
+        .replace("--r--\r\n", &format!("--r--\r\n{}", "--x\r\n".repeat(300)));
+    let got = parse_message(raw.as_bytes(), &Limits::DEFAULT, deadline());
+    assert!(matches!(got, Err(Error::Malformed(_))), "{got:?}");
+}
+
 #[test]
 fn failure_report_keeps_headers_only() {
     let raw = "From: dmarc@reporter.example\r\n\
