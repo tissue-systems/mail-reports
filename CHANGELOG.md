@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-09)
 
 - A TLS report attached under a generic archive type (`application/gzip`,
   `application/x-gzip`, `application/zip`, `application/x-zip-compressed`)
