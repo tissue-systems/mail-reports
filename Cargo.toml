@@ -18,7 +18,7 @@ exclude = [".github/", "fuzz/"]
 mail-parser = "1.0"
 # The aggregate report XML reader. It never expands an entity a document
 # declares, so there is no billion-laughs case to guard.
-quick-xml   = "0.42"
+quick-xml   = "0.43"
 # gzip attachments (`.xml.gz`, `application/tlsrpt+gzip`).
 flate2      = "1"
 # zip attachments. Reporters only use deflate, read through the flate2 above;
